@@ -5,7 +5,12 @@ from pages.fanatical_home_page import FanaticalHomePage
 
 BASE_URL = "https://www.fanatical.com"
 BUNDLES_LIST_URL = f"{BASE_URL}/en/bundle/games"
+# Prefijo de los enlaces de pick-and-mix (lo que aparece en el href de cada tarjeta)
+PICK_AND_MIX_PATH = "/en/pick-and-mix/"
+PICK_AND_MIX_URL  = f"{BASE_URL}{PICK_AND_MIX_PATH}"
 
+# Selector del <a> real de la tarjeta (el antiguo a.HitCard__main__cover ya no existe)
+CARD_LINK_SELECTOR = "a.faux-block-link__overlay-link"
 
 def dismiss_language_banner(page: Page) -> None:
     """Mantener inglés si aparece el banner de idioma."""
@@ -23,7 +28,7 @@ def collect_pick_and_mix_urls(page: Page) -> list[str]:
     home.handle_popups()
     dismiss_language_banner(page)
 
-    page.wait_for_selector("a.HitCard__main__cover", state="attached", timeout=30000)
+    page.wait_for_selector(CARD_LINK_SELECTOR, state="attached", timeout=30000)
 
     prev = 0
     for _ in range(10):
@@ -35,7 +40,7 @@ def collect_pick_and_mix_urls(page: Page) -> list[str]:
         prev = n
 
     hrefs = page.eval_on_selector_all(
-        "a.HitCard__main__cover",
+        CARD_LINK_SELECTOR,
         """els => [...new Set(
             els.map(e => (e.getAttribute('href') || '').split('?')[0])
                .filter(h => h.includes('/pick-and-mix/'))
