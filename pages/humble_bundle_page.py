@@ -28,11 +28,15 @@ class HumbleBundlePage(BasePage):
         'a[href^="/games/"]'
     )
     TIER_HEADER = "h3.tier-header, .js-tier-header"
-    ITEM_VIEW = ".tier-item-view"
-    ITEM_TITLE = ".item-title"
-    ITEM_IMAGE = "img.item-image"
-    DETAILS_VIEW = ".tier-item-details-view"
-    BUNDLE_TITLE = "h1.heading-large .bundle-logo, h1.heading-large, .bundle-title h1"
+    ITEM_VIEW = '[data-testid="bundle-item-card"], .tier-item-view'
+    ITEM_TITLE = '[data-testid="bundle-item-card"] .line-clamp-2, .item-title'
+    ITEM_IMAGE = '[data-testid="product-thumbnail"] img, img.item-image'
+    DETAILS_VIEW = '[data-testid="bundle-item-card"], .tier-item-details-view'
+    TIER_RADIO = '[data-testid="bundle-pdp-right-rail"] [role="radio"]'
+    BUNDLE_TITLE = (
+        '[data-testid="bundle-logo"] img, h1.font-extrabold, '
+        "h1.heading-large .bundle-logo, h1.heading-large, .bundle-title h1"
+    )
 
     def __init__(self, page: Page):
         super().__init__(page)
@@ -92,7 +96,9 @@ class HumbleBundlePage(BasePage):
 
     def get_bundle_title(self) -> str:
         try:
-            logo = self.page.locator("img.bundle-logo").first
+            logo = self.page.locator(
+                '[data-testid="bundle-logo"] img, img.bundle-logo'
+            ).first
             if logo.count() > 0:
                 alt = (logo.get_attribute("alt") or "").strip()
                 if alt:
@@ -117,20 +123,99 @@ class HumbleBundlePage(BasePage):
     def is_skippable_item(title: str) -> bool:
         return bool(_SKIP_TITLE_RE.search(title or ""))
 
-    def collect_tier_items(self) -> dict:
-        """
-        Extrae tiers e ítems de la ficha del bundle.
-        Devuelve:
-          {
-            title, tiers: [{price, label, items:[{title, image, msrp}]}],
-            items: [{title, image, msrp, tier_price, tier_label}]
+    _EXTRACT_CARDS_JS = """() => {
+      const decodeImg = (src) => {
+        if (!src) return '';
+        try {
+          const u = new URL(src, location.origin);
+          return u.searchParams.get('url') || src;
+        } catch (e) { return src; }
+      };
+      return [...document.querySelectorAll('[data-testid="bundle-item-card"]')].map(el => {
+        const img = el.querySelector('[data-testid="product-thumbnail"] img, img');
+        const titleEl = el.querySelector('.line-clamp-2');
+        const title = ((titleEl && titleEl.textContent) || (img && img.alt) || '').trim();
+        const src = img ? (img.currentSrc || img.getAttribute('src') || '') : '';
+        let msrp = '';
+        const spans = [...el.querySelectorAll('span')];
+        for (let i = 0; i < spans.length; i++) {
+          if ((spans[i].textContent || '').trim() === 'MSRP' && spans[i + 1]) {
+            msrp = (spans[i + 1].textContent || '').trim();
+            break;
           }
-        """
-        self.page.locator(self.DETAILS_VIEW).first.wait_for(
-            state="attached", timeout=20000
-        )
+        }
+        return { title, image: decodeImg(src), msrp };
+      });
+    }"""
 
-        raw = self.page.evaluate(
+    def _collect_new_pdp_raw(self) -> dict:
+        """Ficha actual (Next.js): cards + radios de precio en el rail."""
+        radios = self.page.locator(self.TIER_RADIO)
+        radio_count = radios.count()
+        tiers_meta = []
+        for i in range(radio_count):
+            radio = radios.nth(i)
+            aria = (radio.get_attribute("aria-label") or "").strip()
+            text = re.sub(r"\s+", " ", radio.inner_text() or "").strip()
+            price = self._parse_money(aria) or self._parse_money(text)
+            label = aria or text
+            tiers_meta.append(
+                {"index": i, "aria": aria, "text": text, "price": price, "label": label}
+            )
+
+        def _price_sort_key(p: str) -> float:
+            digits = re.sub(r"[^\d.,]", "", p).replace(",", ".")
+            try:
+                return float(digits)
+            except Exception:
+                return 9999.0
+
+        by_title: dict = {}
+        details = []
+        ordered = sorted(tiers_meta, key=lambda t: _price_sort_key(t["price"]))
+        if not ordered:
+            for card in self.page.evaluate(self._EXTRACT_CARDS_JS) or []:
+                title = (card.get("title") or "").strip()
+                if not title:
+                    continue
+                by_title[title] = card
+                details.append(
+                    {
+                        "title": title,
+                        "image": card.get("image") or "",
+                        "msrp": card.get("msrp") or "",
+                        "tier": "",
+                    }
+                )
+        else:
+            seen = set()
+            for meta in ordered:
+                radios.nth(meta["index"]).click(timeout=5000)
+                self.page.locator(self.DETAILS_VIEW).first.wait_for(
+                    state="attached", timeout=10000
+                )
+                self.page.wait_for_timeout(400)
+                for card in self.page.evaluate(self._EXTRACT_CARDS_JS) or []:
+                    title = (card.get("title") or "").strip()
+                    if not title or title in seen:
+                        continue
+                    seen.add(title)
+                    by_title[title] = card
+                    details.append(
+                        {
+                            "title": title,
+                            "image": card.get("image") or "",
+                            "msrp": card.get("msrp") or "",
+                            "tier": meta["label"],
+                        }
+                    )
+
+        presets = [t["label"] for t in ordered if t.get("label")]
+        headers = [t["label"] for t in ordered if t.get("label")]
+        return {"byTitle": by_title, "details": details, "headers": headers, "presets": presets}
+
+    def _collect_legacy_pdp_raw(self) -> dict:
+        return self.page.evaluate(
             """() => {
               const byTitle = {};
               document.querySelectorAll('.tier-item-view').forEach(el => {
@@ -154,6 +239,24 @@ class HumbleBundlePage(BasePage):
             }"""
         )
 
+    def collect_tier_items(self) -> dict:
+        """
+        Extrae tiers e ítems de la ficha del bundle.
+        Devuelve:
+          {
+            title, tiers: [{price, label, items:[{title, image, msrp}]}],
+            items: [{title, image, msrp, tier_price, tier_label}]
+          }
+        """
+        self.page.locator(self.DETAILS_VIEW).first.wait_for(
+            state="attached", timeout=20000
+        )
+
+        if self.page.locator('[data-testid="bundle-item-card"]').count() > 0:
+            raw = self._collect_new_pdp_raw()
+        else:
+            raw = self._collect_legacy_pdp_raw()
+
         items = []
         for d in raw.get("details") or []:
             title = (d.get("title") or "").strip()
@@ -161,8 +264,8 @@ class HumbleBundlePage(BasePage):
                 continue
             tier_label = (d.get("tier") or "").strip()
             tier_price = self._parse_money(tier_label)
-            img = ""
-            if title in (raw.get("byTitle") or {}):
+            img = (d.get("image") or "").strip()
+            if not img and title in (raw.get("byTitle") or {}):
                 img = raw["byTitle"][title].get("image") or ""
             items.append(
                 {
@@ -170,7 +273,8 @@ class HumbleBundlePage(BasePage):
                     "image": img,
                     "msrp": (d.get("msrp") or "").strip(),
                     "tier_price": tier_price,
-                    "tier_label": tier_label or (f"Pay at least {tier_price}" if tier_price else ""),
+                    "tier_label": tier_label
+                    or (f"Pay at least {tier_price}" if tier_price else ""),
                     "skip": self.is_skippable_item(title),
                 }
             )
